@@ -1,0 +1,14 @@
+{
+  "camera_index": 0,
+  "api_url": "https://api.deepseek.com/chat/completions",
+  "model": "deepseek-flash",
+  "window_seconds": 10,
+  "trigger_threshold": 0.5,
+  "cooldown_seconds": 60,
+  "pose_threshold": 0.6,
+  "pose_margin": 0.04,
+  "down_is_larger": true,
+  "min_confidence": 0.95,
+  "min_face_size": 45,
+  "max_faces": 8
+}

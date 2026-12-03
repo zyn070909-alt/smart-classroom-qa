@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Private secrets & local config
+config.private.json
+.env
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Local deliverables & temporary outputs
+*.zip
+*.pptx
+性能测试结果.json
+答辩材料_*.md

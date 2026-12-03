@@ -1,0 +1,2 @@
+# Windows 10/11 x86-64 / Python 3.11 64-bit
+-r requirements.txt

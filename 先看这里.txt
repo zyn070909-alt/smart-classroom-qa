@@ -1,0 +1,20 @@
+智能课堂督导问答系统 · Mac / Windows 共用项目包
+
+你的M芯片Mac：
+1. 完整解压项目包。
+2. 安装带Tcl/Tk的原生Python 3.11（python.org的macOS universal2安装器）。
+3. 先双击 Mac_演示模式.command 看界面。
+4. 正式使用前，运行 Mac_安装依赖.command，等待安装及模型加载检查结束。
+5. 运行 Mac_启动.command，在设置里填写DeepSeek密钥，再开始摄像头监测。
+
+如果.command不能双击执行：
+打开终端，输入 bash 和一个空格，拖入对应的.command文件，按回车。
+相机授权：系统设置 → 隐私与安全性 → 摄像头，允许终端或实际启动程序访问。
+
+Windows：
+安装64位Python 3.11 → 运行 安装依赖.bat → 运行 启动.bat。
+
+目标系统：macOS 13+ Apple Silicon、Windows 10/11 x86-64。
+这是源码运行版，需要Python，不是免安装.app或.exe。
+项目已通过原有46项自动测试和新增8项界面辅助测试。新版真实摄像头、DeepSeek 和 Windows 界面仍需实机验证。
+详细步骤、校准及答辩演示流程见README.md。
