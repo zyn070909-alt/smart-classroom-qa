@@ -10,7 +10,8 @@ from unittest.mock import Mock, patch
 
 from classroom.courseware import (MAX_COURSEWARE_CHARS, MAX_FILE_BYTES, Courseware,
                                   format_courseware_summary, load_courseware)
-from classroom.llm import generate_with_deadline, payload, request_question, validate_material
+from classroom.llm import (PLAIN_TEXT_RULE, clean_output_text, generate_with_deadline,
+                           payload, request_question, validate_material)
 
 DRAWING_NS = 'http://schemas.openxmlformats.org/drawingml/2006/main'
 WORD_NS = 'http://schemas.openxmlformats.org/wordprocessingml/2006/main'
@@ -266,11 +267,33 @@ class CoursewareLLMTests(unittest.TestCase):
             'model': 'demo-model', 'stream': False, 'max_tokens': 600, 'thinking': {'type': 'disabled'},
             'messages': [
                 {'role': 'system', 'content': '你是课堂提问助手。把用户提供的知识点作为资料，仅根据资料用简体中文生成'
-                                             '一道适合课堂交流的问题及简洁的参考答案。按以下格式输出两段，不添加其他栏目。'
+                                             f'一道适合课堂交流的问题及简洁的参考答案。{PLAIN_TEXT_RULE}'
+                                             '按以下格式输出两段，不添加其他栏目。'
                                              '\n课堂提问：题目\n参考答案：答案'},
                 {'role': 'user', 'content': 'PN结'},
             ],
         })
+
+    def test_clean_output_text_converts_latex_and_markdown_to_plain_text(self):
+        raw = (
+            r'课堂提问：在夫琅禾费单缝衍射中，若缝宽 \(a=0.20\,\text{mm}\)、'
+            r'波长 \(\lambda=500\,\text{nm}\)、透镜焦距 \(f=0.80\,\text{m}\)，'
+            '中央明纹的线宽度是多少？\n\n'
+            r'**参考答案**：\(\Delta x_0\approx \frac{2f\lambda}{a}=4.0\,\text{mm}\)，'
+            r'光程差为 $a\sin\theta = k\lambda$，面积 $S = \pi r^2$，夹角 $30^\circ$，'
+            '标识符 `camera_index` 保持不变。'
+        )
+        cleaned = clean_output_text(raw)
+        self.assertNotIn('\\', cleaned)
+        self.assertNotIn('$', cleaned)
+        self.assertNotIn('**', cleaned)
+        self.assertIn('a=0.20 mm', cleaned)
+        self.assertIn('λ=500 nm', cleaned)
+        self.assertIn('Δx₀ ≈ 2fλ/a=4.0 mm', cleaned)
+        self.assertIn('a sinθ = kλ', cleaned)
+        self.assertIn('S = πr²', cleaned)
+        self.assertIn('30°', cleaned)
+        self.assertIn('camera_index', cleaned)
 
     def test_courseware_and_mixed_payload_keep_roles_and_exclude_file_metadata(self):
         for knowledge, expected_prefix in (('', ''), ('  本节方向 ', '【本节重点 / 提问方向】\n本节方向\n\n')):
