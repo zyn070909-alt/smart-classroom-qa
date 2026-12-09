@@ -11,10 +11,11 @@ from pathlib import Path
 SUPPORTED_EXTENSIONS = ('.pptx', '.docx', '.pdf', '.txt', '.md')
 MAX_FILE_BYTES = 20 * 1024 * 1024
 MAX_ARCHIVE_XML_BYTES = 20 * 1024 * 1024
-MAX_COURSEWARE_CHARS = 6000
+MAX_COURSEWARE_CHARS = 24000
 
 _SLIDE = re.compile(r'ppt/slides/slide([0-9]+)\.xml')
 _PAGE_LABEL = re.compile(r'【第 \d+ 页】\n')
+_PRIVATE_USE = re.compile(r'[\ue000-\uf8ff\U000f0000-\U000ffffd\U00100000-\U0010fffd]')
 _DRAWING_NS = ('{http://schemas.openxmlformats.org/drawingml/2006/main}',
                '{http://purl.oclc.org/ooxml/drawingml/main}')
 _XML_LIMIT_ERROR = '课件 XML 解压后超过 20 MiB，请拆分或精简课件。'
@@ -34,6 +35,7 @@ class Courseware:
 
 
 def _normalize(text):
+    text = _PRIVATE_USE.sub('', text)
     text = '\n'.join(re.sub(r'\s+', ' ', line).strip() for line in text.splitlines())
     return re.sub(r'\n{3,}', '\n\n', text).strip()
 
@@ -172,7 +174,7 @@ def _excerpt(text, limit):
     return prefix.rstrip()
 
 
-def load_courseware(path, max_chars=MAX_COURSEWARE_CHARS) -> Courseware:
+def load_courseware(path, max_chars=MAX_COURSEWARE_CHARS, *, allow_image_only=False) -> Courseware:
     if type(max_chars) is not int or max_chars < 1:
         raise ValueError('课件节选字数上限必须为正整数。')
     path = Path(path)
@@ -207,7 +209,7 @@ def load_courseware(path, max_chars=MAX_COURSEWARE_CHARS) -> Courseware:
     else:
         text, sections = _read_office(BytesIO(data), kind)
 
-    if not text:
+    if not text and (not allow_image_only or kind in ('txt', 'md')):
         raise ValueError('未提取到文字。纯图片或扫描版课件请先进行文字识别，或换用含文字的文件。')
     total_chars = len(text)
     truncated = total_chars > max_chars

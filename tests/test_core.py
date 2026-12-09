@@ -1,10 +1,8 @@
-import csv
-import io
 import json
 import tempfile
 import unittest
 import urllib.error
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
@@ -62,28 +60,79 @@ class StatsTests(unittest.TestCase):
         self.assertEqual(self.stats.snapshot(2).valid,0)
 
     def test_stop_rejects_late_results_and_preserves_totals(self):
-        self.stats.add(0,[UP]);self.stats.stop(datetime(2026,10,20,9))
-        self.assertFalse(self.stats.add(2,[DOWN]))
-        self.assertEqual(self.stats.export_data()[2:],[1,1,'100.00%'])
+        self.stats.add(0, [UP])
+        self.stats.add(60, [DOWN])
+        self.stats.stop(self.stats.start + timedelta(seconds=65))
+        self.assertFalse(self.stats.add(66, [UP]))
+        self.assertEqual((self.stats.total_up, self.stats.total_valid), (1, 2))
+        self.assertEqual(self.stats.export_data(wall=self.stats.start + timedelta(minutes=10)), [
+            ['2026-10-20 08:00:00 - 08:01:00', '100.00%', '正常'],
+            ['2026-10-20 08:01:00 - 08:01:05', '0.00%', '低于预警线'],
+            ['本节课汇总（2026-10-20 08:00:00 - 08:01:05）', '50.00%', '-'],
+        ])
 
     def test_begin_resets_session(self):
-        self.stats.add(0,[UP]);self.stats.begin(100)
-        self.assertEqual(self.stats.total_valid,0)
+        self.stats.add(0, [UP])
+        self.stats.begin(100, self.stats.start)
+        self.assertEqual(self.stats.total_valid, 0)
         self.assertFalse(self.stats.window)
+        self.assertEqual(self.stats.export_data(wall=self.stats.start)[0][1:], ['数据不足', '数据不足'])
+
+    def test_export_minutes_keeps_empty_intervals_and_weighted_summary(self):
+        self.stats.add(0, [UP, DOWN, UNKNOWN])
+        self.stats.add(119, [UNKNOWN])
+        self.stats.add(120, [UP, UP, UP, DOWN])
+        end = self.stats.start + timedelta(seconds=135)
+        self.assertEqual(self.stats.export_data(wall=end), [
+            ['2026-10-20 08:00:00 - 08:01:00', '50.00%', '低于预警线'],
+            ['2026-10-20 08:01:00 - 08:02:00', '数据不足', '数据不足'],
+            ['2026-10-20 08:02:00 - 08:02:15', '75.00%', '正常'],
+            ['本节课汇总（2026-10-20 08:00:00 - 08:02:15）', '66.67%', '-'],
+        ])
+        self.assertEqual(self.stats.export_data(wall=end, threshold=0.75)[2][2], '低于预警线')
+
+    def test_export_custom_buckets_cross_midnight_and_include_exact_end(self):
+        start = datetime(2026, 10, 20, 23, 59, 55)
+        self.stats.begin(100, start)
+        self.stats.add(100, [DOWN])
+        self.stats.add(105, [UP])
+        self.stats.add(110, [DOWN])
+        self.assertEqual(self.stats.export_data(wall=start + timedelta(seconds=10), bucket_seconds=5), [
+            ['2026-10-20 23:59:55 - 2026-10-21 00:00:00', '0.00%', '低于预警线'],
+            ['2026-10-21 00:00:00 - 00:00:05', '50.00%', '低于预警线'],
+            ['本节课汇总（2026-10-20 23:59:55 - 2026-10-21 00:00:05）', '33.33%', '-'],
+        ])
 
     def test_csv_unicode_and_no_faces_or_key(self):
-        self.stats.add(0,[UP,DOWN])
+        self.stats.add(0, [UP, DOWN])
+        end = self.stats.start + timedelta(seconds=12)
         with tempfile.TemporaryDirectory() as tmp:
-            p=Path(tmp)/'report.csv';export_csv(p,self.stats.export_data())
-            self.assertTrue(p.read_bytes().startswith(b'\xef\xbb\xbf'))
-            rows=list(csv.reader(io.StringIO(p.read_text(encoding='utf-8-sig'))))
-            self.assertEqual(len(rows),2)
-            self.assertEqual(rows[1][-1],'50.00%')
-            self.assertEqual(len(rows[1]),5)
+            path = Path(tmp) / 'report.csv'
+            export_csv(path, self.stats.export_data(wall=end))
+            contents = path.read_bytes()
+        self.assertTrue(contents.startswith(b'\xef\xbb\xbf'))
+        # The complete file is limited to the three public fields and aggregate values.
+        self.assertEqual(contents.decode('utf-8-sig'),
+                         '时间段,抬头率,状态\r\n'
+                         '2026-10-20 08:00:00 - 08:00:12,50.00%,低于预警线\r\n'
+                         '本节课汇总（2026-10-20 08:00:00 - 08:00:12）,50.00%,-\r\n')
 
     def test_export_empty(self):
-        self.assertEqual(self.stats.export_data()[-1],'数据不足')
-        self.assertRaises(ValueError,Statistics().export_data)
+        self.assertEqual(self.stats.export_data(wall=self.stats.start), [
+            ['2026-10-20 08:00:00 - 08:00:00', '数据不足', '数据不足'],
+            ['本节课汇总（2026-10-20 08:00:00 - 08:00:00）', '数据不足', '-'],
+        ])
+
+    def test_running_export_defaults_to_current_wall_time(self):
+        end = self.stats.start + timedelta(seconds=20)
+        with patch('classroom.stats.datetime') as clock:
+            clock.now.return_value = end
+            rows = self.stats.export_data()
+        self.assertEqual(rows[0], ['2026-10-20 08:00:00 - 08:00:20', '数据不足', '数据不足'])
+
+    def test_export_before_begin(self):
+        with self.assertRaisesRegex(ValueError, '^请先开始一次监测。$'):
+            Statistics().export_data()
 
 
 class GateTests(unittest.TestCase):

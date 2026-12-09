@@ -1,7 +1,10 @@
 """Tkinter desktop UI for camera monitoring and teacher-reviewed questions."""
 import math
+import os
 import queue
 import re
+import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -9,11 +12,13 @@ import tkinter as tk
 from collections import deque
 from dataclasses import dataclass, fields, replace
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from tkinter import filedialog, font, messagebox, ttk
 
 from .config import Config, load_config, load_key, save_config
 from .courseware import SUPPORTED_EXTENSIONS, format_courseware_summary, load_courseware
+from .courseware_preview import VISUAL_KINDS, CoursewarePreview
 from .llm import generate_with_deadline, validate_material
 from .stats import DOWN, UNKNOWN, UP, RequestGate, Statistics, export_csv, percent
 from .vision import FRESH_SECONDS, CameraWorker
@@ -30,6 +35,13 @@ FACE_COLORS = {UP: TEAL, DOWN: RED, UNKNOWN: AMBER}
 TREND_SECONDS = 60
 COURSEWARE_BAR_HEIGHT = 26
 ANSWER_HEADER = re.compile(r'^\s*(?:#{1,6}\s*)?\*{0,2}参考答案\*{0,2}\s*[：:]\s*\*{0,2}\s*', re.MULTILINE)
+
+
+def format_duration(seconds):
+    minutes, seconds = divmod(max(0, int(seconds)), 60)
+    hours, minutes = divmod(minutes, 60)
+    duration = f'{minutes:02d}:{seconds:02d}'
+    return f'{hours:02d}:{duration}' if hours else duration
 
 
 def draw_rounded_rect(canvas, x1, y1, x2, y2, r, **kwargs):
@@ -284,6 +296,40 @@ class Question:
     created: datetime
 
 
+class CoursewarePageCanvas(tk.Canvas):
+    def __init__(self, parent):
+        super().__init__(parent, bg=SHADOW, highlightthickness=0)
+        self._item = self.create_image(0, 0)
+        self._page = self._photo = self._image_tk = None
+        self.bind('<Configure>', self._fit_page)
+
+    def set_page(self, png):
+        try:
+            from PIL import Image, ImageTk
+        except ImportError:
+            self._page = tk.PhotoImage(master=self, data=png, format='png')
+        else:
+            with Image.open(BytesIO(png)) as image:
+                self._page = image.copy()
+            self._image_tk = ImageTk
+            self._resample = Image.Resampling.LANCZOS
+        self._fit_page()
+
+    def _fit_page(self, event=None):
+        width, height = (event.width, event.height) if event else (self.winfo_width(), self.winfo_height())
+        if self._page is None or min(width, height) < 2:
+            return
+        if self._image_tk is not None:
+            image = self._page.copy()
+            image.thumbnail((width, height), self._resample)
+            self._photo = self._image_tk.PhotoImage(image, master=self)
+        else:
+            step = max(1, math.ceil(max(self._page.width() / width, self._page.height() / height)))
+            self._photo = self._page if step == 1 else self._page.subsample(step, step)
+        self.coords(self._item, width / 2, height / 2)
+        self.itemconfigure(self._item, image=self._photo)
+
+
 SETTINGS = {
     'camera_index': '摄像头编号',
     'window_seconds': '统计窗口（秒）',
@@ -317,6 +363,9 @@ class App:
         self.trend_ended = None
         self.history = []
         self.courseware = None
+        self.courseware_renderer = None
+        self.courseware_dialog = None
+        self.courseware_preview_result = None
         self.courseware_sequence = 0
         self.parsing_courseware = False
         self.pending_question = None
@@ -455,11 +504,12 @@ class App:
         counts = tk.Frame(card, bg=WHITE)
         counts.pack(fill='x', padx=6, pady=(0, 4))
         self.count_labels = []
-        for title, color in ((UP, '#248A3D'), (DOWN, ERROR_INK), (UNKNOWN, WARM_INK), ('累计有效观测', INK)):
+        for title, color, initial in ((UP, '#248A3D', '0'), (DOWN, ERROR_INK, '0'),
+                                      (UNKNOWN, WARM_INK, '0'), ('已监测时长', INK, '00:00')):
             group = tk.Frame(counts, bg=WHITE)
             group.pack(side='left', expand=True)
             self._label(group, title, 12, color=MUTED).pack(side='left')
-            total = self._label(group, '0', 12, color=color, bold=True)
+            total = self._label(group, initial, 12, color=color, bold=True)
             total.pack(side='left', padx=(3, 0))
             self.count_labels.append(total)
         legends = tk.Frame(card, bg=WHITE)
@@ -585,7 +635,7 @@ class App:
 
         def parse():
             try:
-                result = load_courseware(path), ''
+                result = load_courseware(path, allow_image_only=True), ''
             except ValueError as exc:
                 result = None, str(exc)
             except Exception:
@@ -600,34 +650,260 @@ class App:
     def _remove_courseware(self):
         self.courseware_sequence += 1
         self.parsing_courseware = False
+        self._reset_courseware_preview()
         self.courseware = None
         self._update_courseware()
         self._update_question()
         self._update_buttons()
         self._set_feedback('已移除课件。')
 
+    def _open_courseware_file(self, path):
+        try:
+            if sys.platform == 'darwin':
+                subprocess.Popen(['open', str(path)])
+            elif os.name == 'nt':
+                os.startfile(str(path))
+            else:
+                subprocess.Popen(['xdg-open', str(path)])
+        except Exception as exc:
+            self._set_feedback(f'无法打开原文件：{exc}', 'warning')
+
+    def _split_courseware_pages(self, text):
+        parts = re.split(r'(?=【第 \d+ 页】\n)', text)
+        pages = []
+        for part in parts:
+            part = part.strip()
+            if not part:
+                continue
+            first_line, _, rest = part.partition('\n')
+            if first_line.startswith('【第 ') and first_line.endswith(' 页】'):
+                pages.append((first_line, rest.strip()))
+            else:
+                pages.append(('全文内容', part))
+        return pages
+
     def _preview_courseware(self):
         courseware = self.courseware
         if courseware is None:
             return
+        if self.courseware_dialog is not None:
+            self.courseware_dialog.lift()
+            return
         dialog = self._dialog('课件预览')
+        self.courseware_dialog = dialog
         dialog.resizable(True, True)
-        dialog.geometry('620x420')
-        dialog.minsize(420, 300)
-        self._label(dialog, format_courseware_summary(courseware), 13, bold=True,
-                    anchor='w', justify='left', wraplength=380).pack(fill='x', padx=14, pady=(12, 3))
-        self._label(dialog, f'将发送给模型的课件节选 · {len(courseware.text)} 字', 12,
-                    color=MUTED, anchor='w').pack(fill='x', padx=14)
-        self._button(dialog, '关闭', dialog.destroy, height=28).pack(side='bottom', anchor='e', padx=14, pady=10)
-        excerpt = RoundedTextBox(dialog, text_font=self._font(13))
-        excerpt.pack(fill='both', expand=True, padx=14, pady=(8, 0))
+        dialog.geometry('740x540')
+        dialog.minsize(520, 380)
+
+        def on_destroy(event):
+            if event.widget is dialog:
+                self.courseware_dialog = self.courseware_preview_result = None
+
+        dialog.bind('<Destroy>', on_destroy)
+        dialog.bind('<Escape>', lambda _event: dialog.destroy())
+
+        header = tk.Frame(dialog, bg=BG)
+        header.pack(fill='x', padx=16, pady=(14, 4))
+        self._label(header, format_courseware_summary(courseware), 14, bold=True,
+                    bg=BG, anchor='w', justify='left', wraplength=470).pack(fill='x')
+        sub = (f'共 {courseware.total_chars} 字 · 已节选前 {len(courseware.text)} 字发送给模型'
+               if courseware.truncated else f'已完整解析 · 共 {len(courseware.text)} 字将用于智能出题')
+        if not courseware.text:
+            sub = '未提取到文字，可填写本节知识点后出题。'
+        detail = self._label(header, sub, 11, color=MUTED, bg=BG, anchor='w')
+        detail.pack(fill='x', pady=(2, 0))
+
+        def copy_text():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(courseware.text)
+            detail.configure(text='已复制提取文本。')
+
+        bottom = tk.Frame(dialog, bg=BG)
+        bottom.pack(side='bottom', fill='x', padx=16, pady=12)
+        self._button(bottom, '关闭', dialog.destroy, height=28).pack(side='right')
+        copy = self._button(bottom, '复制提取文本', copy_text, height=28)
+        copy.pack(side='left', padx=(0, 8))
+        copy.set_enabled(bool(courseware.text))
+        self._button(bottom, '用系统应用打开', lambda: self._open_courseware_file(courseware.path),
+                     'soft_blue', height=28).pack(side='left')
+
+        visual = courseware.kind in VISUAL_KINDS
+        if visual:
+            tabs = tk.Frame(dialog, bg=BG)
+            tabs.pack(fill='x', padx=16, pady=(2, 0))
+        body = tk.Frame(dialog, bg=BG)
+        body.pack(fill='both', expand=True, padx=16, pady=(6, 0))
+        text_view = self._courseware_text_view(body, courseware.text)
+        if not visual:
+            text_view.pack(fill='both', expand=True)
+            return
+
+        if self.courseware_renderer is None:
+            self.courseware_renderer = CoursewarePreview(courseware.path)
+        status = self._label(tabs, size=11, color=MUTED, bg=BG, anchor='w',
+                             justify='left', wraplength=460)
+        original_view = tk.Frame(body, bg=BG)
+        nav = tk.Frame(original_view, bg=BG)
+        nav.pack(side='bottom', pady=(5, 0))
+        canvas = CoursewarePageCanvas(original_view)
+        canvas.pack(fill='both', expand=True)
+        page, count, pending, showing_original = 1, 0, False, False
+
+        def show_view(original):
+            nonlocal showing_original
+            showing_original = original
+            hidden, shown = (text_view, original_view) if original else (original_view, text_view)
+            hidden.pack_forget()
+            shown.pack(fill='both', expand=True)
+            dialog.focus_set()
+            original_button.set_enabled(not original)
+            text_button.set_enabled(original)
+
+        def show_status(text):
+            status.configure(text=text)
+            if text:
+                status.pack(side='bottom', fill='x', pady=(4, 0))
+            else:
+                status.pack_forget()
+
+        def update_navigation():
+            position.configure(text=f'第 {page} / {count} 页' if count else '正在获取页数…')
+            previous.set_enabled(not pending and page > 1)
+            following.set_enabled(not pending and page < count)
+
+        def receive_preview(requested_page, result):
+            nonlocal pending, page, count
+            pending = False
+            if result is not None:
+                try:
+                    canvas.set_page(result.png)
+                except (OSError, ValueError, tk.TclError):
+                    result = None
+            if result is None:
+                show_view(False)
+                original_button.set_enabled(False)
+                show_status('原版画面暂无法显示，已切换为提取文本。可点击「用系统应用打开」查看原文件。')
+            else:
+                page, count = requested_page, result.count
+                show_status('')
+            update_navigation()
+
+        def request_page(requested_page):
+            nonlocal pending
+            pending = True
+            update_navigation()
+            show_status('正在渲染原版课件预览…')
+            self._request_courseware_page(requested_page, receive_preview)
+
+        def turn(delta):
+            if showing_original and not pending and 1 <= page + delta <= count:
+                request_page(page + delta)
+            if showing_original:
+                return 'break'
+
+        original_button = self._button(tabs, '原版画面', lambda: show_view(True), 'soft_blue', height=28)
+        original_button.pack(side='left', padx=(0, 6))
+        text_button = self._button(tabs, '提取文本', lambda: show_view(False), height=28)
+        text_button.pack(side='left')
+        previous = self._button(nav, '上一页', lambda: turn(-1), height=26)
+        previous.pack(side='left')
+        position = self._label(nav, size=11, color=MUTED, bg=BG)
+        position.pack(side='left', padx=12)
+        following = self._button(nav, '下一页', lambda: turn(1), height=26)
+        following.pack(side='left')
+        for key, delta in (('Left', -1), ('Prior', -1), ('Right', 1), ('Next', 1)):
+            dialog.bind(f'<{key}>', lambda _event, step=delta: turn(step))
+        show_view(True)
+        request_page(1)
+
+    def _request_courseware_page(self, page, callback):
+        token = object()
+        self.courseware_preview_result = token, page, callback
+        renderer, events = self.courseware_renderer, self.events
+
+        def render():
+            try:
+                result = renderer.render_page(page)
+            except Exception:
+                result = None
+            events.put((token, 'courseware-preview', result))
+
+        try:
+            # Let the worker remove its temporary files if the app closes mid-conversion.
+            threading.Thread(target=render, name='courseware-preview', daemon=False).start()
+        except RuntimeError:
+            self.handle(token, 'courseware-preview', None)
+
+    def _reset_courseware_preview(self):
+        if self.courseware_dialog is not None:
+            self.courseware_dialog.destroy()
+        if self.courseware_renderer is not None:
+            self.courseware_renderer.close()
+            self.courseware_renderer = None
+
+    def _courseware_text_view(self, parent, text):
+        view = tk.Frame(parent, bg=BG)
+        pages = self._split_courseware_pages(text) or [('全文内容', '（未提取到文字）')]
+        has_pages = len(pages) > 1 and pages[0][0].startswith('【第 ')
+        excerpt = RoundedTextBox(view, text_font=self._font(13))
+        excerpt.text.configure(spacing1=3, spacing2=5, spacing3=4, padx=12, pady=10)
+        excerpt.text.tag_configure(
+            'page_header',
+            font=self._font(13, bold=True),
+            foreground=BLUE,
+            background='#EFF6FF',
+            spacing1=12,
+            spacing3=6,
+            lmargin1=8,
+            lmargin2=8,
+        )
+        excerpt.text.tag_configure(
+            'page_body',
+            font=self._font(13),
+            foreground=INK,
+            lmargin1=10,
+            lmargin2=10,
+        )
+
+        def render_view(selected='全部页面'):
+            excerpt.text.configure(state='normal')
+            excerpt.text.delete('1.0', 'end')
+            items = pages if selected == '全部页面' else [p for p in pages if p[0] == selected]
+            for idx, (title_line, body) in enumerate(items):
+                if idx > 0:
+                    excerpt.text.insert('end', '\n')
+                if has_pages:
+                    excerpt.text.insert('end', f'  {title_line}  \n', 'page_header')
+                excerpt.text.insert('end', (body or '（本页无文本内容）') + '\n', 'page_body')
+            excerpt.text.yview_moveto(0.0)
+            excerpt.text.configure(state='disabled')
+
+        if has_pages:
+            nav = tk.Frame(view, bg=BG)
+            nav.pack(fill='x', pady=(2, 4))
+            self._label(nav, '页面筛选：', 11, color=MUTED, bg=BG).pack(side='left')
+            choices = ['全部页面'] + [p[0] for p in pages]
+            selected_var = tk.StringVar(value='全部页面')
+            combo = ttk.Combobox(nav, textvariable=selected_var, values=choices, state='readonly', width=14)
+            combo.pack(side='left', padx=(2, 8))
+
+            def step(delta):
+                cur = choices.index(selected_var.get()) if selected_var.get() in choices else 0
+                nxt = max(0, min(len(choices) - 1, cur + delta))
+                selected_var.set(choices[nxt])
+                render_view(choices[nxt])
+
+            combo.bind('<<ComboboxSelected>>', lambda _e: render_view(selected_var.get()))
+            self._button(nav, '上一页', lambda: step(-1), 'ghost', height=24, padding=8).pack(side='left', padx=2)
+            self._button(nav, '下一页', lambda: step(1), 'ghost', height=24, padding=8).pack(side='left', padx=2)
+
+        excerpt.pack(fill='both', expand=True)
         scroll = ttk.Scrollbar(excerpt.inner, orient='vertical', command=excerpt.text.yview,
                                style='Question.Vertical.TScrollbar')
         scroll.grid(row=0, column=1, sticky='ns')
         excerpt.text.configure(yscrollcommand=scroll.set)
-        excerpt.text.insert('1.0', courseware.text)
-        excerpt.text.configure(state='disabled')
-        dialog.bind('<Escape>', lambda _event: dialog.destroy())
+        render_view('全部页面')
+        return view
 
     def _set_feedback(self, text, tone='normal'):
         if self.parsing_courseware:
@@ -703,7 +979,7 @@ class App:
         self.stopping, self.ready = True, False
         self.worker.stop()
         self.trend_ended = time.monotonic()
-        self.stats.stop()
+        self.stats.stop(now=self.trend_ended)
         self.faces, self.detect_stamp, self.capped = [], 0.0, False
         if self.calibration is not None:
             self.calibration[0].destroy()
@@ -717,21 +993,33 @@ class App:
         if not self._confirm_unexported('关闭窗口'):
             return
         self.closed = True
+        self._reset_courseware_preview()
         if self.worker is not None:
             self.worker.stop()
         self.root.destroy()
 
     def handle(self, session, kind, value):
+        if kind == 'courseware-preview':
+            pending = self.courseware_preview_result
+            if pending is not None and pending[0] is session:
+                self.courseware_preview_result = None
+                _, page, deliver = pending
+                deliver(page, value)
+            return
         if kind == 'courseware':
             if not self.parsing_courseware or session != self.courseware_sequence:
                 return
             self.parsing_courseware = False
             courseware, error = value
             if courseware is not None:
+                self._reset_courseware_preview()
                 self.courseware = courseware
                 self._update_courseware()
                 self._update_question()
-                self._set_feedback('课件已载入，可以直接生成问题或填写本节重点。')
+                if courseware.text:
+                    self._set_feedback('课件已载入，可以直接生成问题或填写本节重点。')
+                else:
+                    self._set_feedback('课件已载入，可预览原版画面。请填写本节知识点后出题。')
             else:
                 self._set_feedback(error, 'error')
             self._update_buttons()
@@ -841,8 +1129,9 @@ class App:
             tone = (RED if window_rate < self.cfg.trigger_threshold else AMBER
                     if window_rate == self.cfg.trigger_threshold else TEAL)
         self.rate_labels[1].configure(text=percent(snap.window_up, snap.window_valid), fg=tone)
-        for label, total in zip(self.count_labels, (snap.up, snap.down, snap.unknown, self.stats.total_valid)):
+        for label, total in zip(self.count_labels, (snap.up, snap.down, snap.unknown)):
             label.configure(text=f'{total:,}')
+        self.count_labels[3].configure(text=format_duration(self.stats.elapsed_seconds(now)))
         self._draw_chart(now if self.trend_ended is None else self.trend_ended)
 
     def _draw_chart(self, now):
@@ -1025,7 +1314,7 @@ class App:
     def generate(self, automatic=False, now=None):
         if self.gate.busy or self.parsing_courseware:
             return
-        courseware = self.courseware
+        courseware = self.courseware if self.courseware and self.courseware.text else None
         try:
             text = validate_material(self.knowledge.get('1.0', 'end-1c'), courseware)
         except ValueError as exc:
@@ -1084,8 +1373,10 @@ class App:
                 prompt = '正在生成课堂提问与参考答案…'
             elif not self.key:
                 prompt = '尚未配置 API 密钥，配置后即可生成课堂提问'
-            elif self.courseware:
+            elif self.courseware and self.courseware.text:
                 prompt = message or '课件已就绪，可直接点击「生成问题」，也可填写本节重点'
+            elif self.courseware:
+                prompt = message or '课件未提取到文字，请填写本节知识点后生成问题'
             else:
                 prompt = message or '上传课件或输入本节知识点后，点击「生成问题」'
             self.empty_prompt.configure(text=prompt, wraplength=370)
@@ -1128,7 +1419,7 @@ class App:
 
     def export(self):
         try:
-            data = self.stats.export_data()
+            data = self.stats.export_data(threshold=self.cfg.trigger_threshold)
         except ValueError as exc:
             self._set_feedback(str(exc), 'error')
             return
@@ -1319,10 +1610,10 @@ class App:
     def _help(self):
         messagebox.showinfo(
             '使用说明',
-            '启动监测后，可查看当前抬头率及滑动窗口。累计有效观测以人次计，抬头率仅表示可判定姿态中的抬头比例。\n\n'
+            '启动监测后，可查看当前抬头率及滑动窗口。抬头率表示可判定姿态中的抬头比例。\n\n'
             '真实模式下，可在恰好一张人脸的画面中采集正视和低头样本进行校准。课堂拍摄前请告知参与者用途。\n\n'
             '上传课件或填写知识点后，配置 API 密钥即可手动或自动生成问题。两者同时提供时，知识点作为本节提问重点。使用前请教师审核。\n\n'
             '程序在本机提取课件文字。模型服务只接收课件的文字节选、填写的知识点和生成指令。原始文件和摄像头画面均留在本机。\n\n'
-            '停止监测后可导出 CSV 汇总。模拟模式下可切换三张模拟人脸的姿态。',
+            '停止监测后可导出 CSV 报表，查看每分钟的抬头率、预警状态及全节课汇总。模拟模式下可切换三张模拟人脸的姿态。',
             parent=self.root,
         )

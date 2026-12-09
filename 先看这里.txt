@@ -6,6 +6,7 @@
 3. 先双击 Mac_演示模式.command 看界面。
 4. 正式使用前，运行 Mac_安装依赖.command，等待安装及模型加载检查结束。
 5. 运行 Mac_启动.command，在设置里填写DeepSeek密钥，再开始摄像头监测。
+6. 停止监测后点击「导出报表」。CSV 有时间段、抬头率、状态三列，每分钟一行，末行汇总本节课，可用 Excel 或 Numbers 打开。
 
 如果.command不能双击执行：
 打开终端，输入 bash 和一个空格，拖入对应的.command文件，按回车。
@@ -16,5 +17,5 @@ Windows：
 
 目标系统：macOS 13+ Apple Silicon、Windows 10/11 x86-64。
 这是源码运行版，需要Python，不是免安装.app或.exe。
-项目已通过原有46项自动测试和新增8项界面辅助测试。新版真实摄像头、DeepSeek 和 Windows 界面仍需实机验证。
+项目已通过83项自动测试。新版真实摄像头、DeepSeek 和 Windows 界面仍需实机验证。
 详细步骤、校准及答辩演示流程见README.md。

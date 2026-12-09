@@ -5,3 +5,4 @@ mtcnn==1.0.0
 tensorflow==2.20.0
 certifi>=2024.8.30
 pypdf>=5.0.0,<6
+PyMuPDF>=1.24

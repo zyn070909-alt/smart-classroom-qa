@@ -98,6 +98,19 @@ class CoursewareTests(unittest.TestCase):
         self.assertEqual(courseware.sections, 3)
         self.assertEqual(courseware.text, '【第 1 页】\nPN结\n电流方向\n\n【第 3 页】\n第三页')
 
+    def test_extraction_removes_private_use_characters(self):
+        path = self.archive('公式.pptx', {
+            'ppt/slides/slide1.xml': slide('式\ue000中\uf8ff：x≤y\U000f0000', '\ue001', '下一行'),
+        })
+        self.assertEqual(load_courseware(path).text, '【第 1 页】\n式中：x≤y\n\n下一行')
+
+    def test_image_only_documents_can_be_loaded_for_visual_preview(self):
+        path = self.archive('图片.pptx', {'ppt/slides/slide1.xml': slide()})
+        courseware = load_courseware(path, allow_image_only=True)
+        self.assertEqual((courseware.text, courseware.total_chars, courseware.sections), ('', 0, 1))
+        with self.assertRaisesRegex(ValueError, '未提取到文字'):
+            load_courseware(self.file('空白.txt', b'  '), allow_image_only=True)
+
     def test_document_paragraphs_and_table_cells_in_order(self):
         xml = (f'<w:document xmlns:w="{WORD_NS}"><w:body>'
                '<w:p><w:r><w:t>导</w:t></w:r><w:r><w:t>论</w:t></w:r></w:p>'
@@ -143,6 +156,7 @@ class CoursewareTests(unittest.TestCase):
         self.require_pdf_backend()
         with self.assertRaisesRegex(ValueError, '未提取到文字'):
             load_courseware(self.file('空白.pdf', pdf_bytes('')))
+        self.assertEqual(load_courseware(self.folder / '空白.pdf', allow_image_only=True).sections, 1)
         with self.assertRaisesRegex(ValueError, 'PDF.*损坏'):
             load_courseware(self.file('损坏.pdf', b'not a pdf'))
 
@@ -259,7 +273,7 @@ class CoursewareLLMTests(unittest.TestCase):
             validate_material('字' * 501, self.courseware)
         with self.assertRaisesRegex(ValueError, '没有可用文字'):
             validate_material('重点', replace(self.courseware, text='   '))
-        with self.assertRaisesRegex(ValueError, '6000 字'):
+        with self.assertRaisesRegex(ValueError, f'{MAX_COURSEWARE_CHARS} 字'):
             payload('', 'demo-model', replace(self.courseware, text='字' * (MAX_COURSEWARE_CHARS + 1)))
 
     def test_legacy_payload_exact_match(self):
